@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import tempfile
 import ipaddress
 import json
 import os
@@ -33,6 +34,7 @@ OS_NAME = platform.system().lower()
 OUTPUT_DIR = Path("output")
 OUTPUT_DIR.mkdir(exist_ok=True)
 BASELINE_PATH = OUTPUT_DIR / "baseline.json"
+MACOS_HELPER_APP = Path(__file__).resolve().parent / "macos_helper" / "AirDiffScanner.app"
 PING_TARGET = os.getenv("WIFI_PING_TARGET", "1.1.1.1")
 
 
@@ -153,7 +155,89 @@ def security_rank(sec: str) -> int:
 # ========================================
 # Cross-Platform Wi-Fi Scanners
 # ========================================
+
+def format_security(raw: str) -> str:
+    if not raw or raw == "Unknown":
+        return "Unknown"
+    mapping = {
+        "spairport_security_mode_none": "Open",
+        "spairport_security_mode_wep": "WEP",
+        "spairport_security_mode_wpa_personal": "WPA Personal",
+        "spairport_security_mode_wpa_personal_mixed": "WPA/WPA2",
+        "spairport_security_mode_wpa2_personal": "WPA2 Personal",
+        "spairport_security_mode_wpa2_personal_mixed": "WPA2 Mixed",
+        "spairport_security_mode_wpa3_personal": "WPA3 Personal",
+        "spairport_security_mode_wpa3_transition": "WPA2/WPA3",
+        "pairport_security_mode_wpa3_transition": "WPA2/WPA3",
+        "spairport_security_mode_wpa2_enterprise": "WPA2 Enterprise",
+        "spairport_security_mode_wpa3_enterprise": "WPA3 Enterprise",
+    }
+    key = raw.strip().lower()
+    if key in mapping:
+        return mapping[key]
+    cleaned = re.sub(r"^s?pairport_security_mode_", "", key)
+    return cleaned.replace("_", " ").upper() if cleaned != key else raw
+
+
+def _scan_macos_corewlan() -> tuple[Optional[list[NetworkInfo]], Optional[str]]:
+    if not MACOS_HELPER_APP.exists():
+        return None, None
+
+    with tempfile.NamedTemporaryFile(prefix="airdiff_", suffix=".json", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+
+    try:
+        code, _, err = run_cmd(
+            ["open", "-W", "-g", "-n", str(MACOS_HELPER_APP), "--args", "--out", str(tmp_path)],
+            timeout=25,
+        )
+        if code != 0 or not tmp_path.exists() or tmp_path.stat().st_size == 0:
+            return None, err or "AirDiffScanner helper produced no output"
+
+        payload = json.loads(tmp_path.read_text(encoding="utf-8"))
+        if payload.get("error"):
+            return None, str(payload["error"])
+
+        networks: list[NetworkInfo] = []
+        for item in payload.get("networks", []):
+            rssi = item.get("rssi")
+            noise = item.get("noise")
+            if isinstance(rssi, int) and isinstance(noise, int):
+                sig_raw = f"{rssi} dBm / {noise} dBm"
+                sig_pct = dbm_to_pct(rssi)
+            else:
+                sig_raw = "Unknown"
+                sig_pct = None
+
+            ch = item.get("channel")
+            ch_str = str(ch) if isinstance(ch, int) and ch > 0 else "Unknown"
+            networks.append(
+                NetworkInfo(
+                    ssid=str(item.get("ssid") or "<hidden>"),
+                    bssid=str(item.get("bssid") or "unknown").lower(),
+                    channel=ch_str,
+                    band=str(item.get("band") or "Unknown"),
+                    signal_raw=sig_raw,
+                    signal_pct=sig_pct,
+                    security=format_security(str(item.get("security") or "Unknown")),
+                    phy_mode=str(item.get("phy_mode") or "Unknown"),
+                    connected=bool(item.get("connected", False)),
+                )
+            )
+        return networks, None
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, f"Helper parse error: {exc}"
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def scan_macos() -> tuple[list[NetworkInfo], Optional[str]]:
+    # 1. Prefer local CoreWLAN helper bundle for un-redacted SSIDs & BSSIDs
+    helper_nets, _ = _scan_macos_corewlan()
+    if helper_nets is not None:
+        return helper_nets, None
+
+    # 2. Fallback to system_profiler (redacted on Sequoia 15.6+ / Tahoe)
     code, out, err = run_cmd(["system_profiler", "SPAirPortDataType", "-json"], timeout=30)
     if code != 0 or not out:
         return [], err or "SPAirPortDataType failed"
@@ -167,31 +251,34 @@ def scan_macos() -> tuple[list[NetworkInfo], Optional[str]]:
                 if isinstance(current, dict):
                     ch, band = parse_channel_band(str(current.get("spairport_network_channel", "")))
                     sig_raw = str(current.get("spairport_signal_noise", "Unknown"))
-                    networks.append(
-                        NetworkInfo(
-                            ssid=current.get("_name", "<hidden>"),
-                            bssid=str(current.get("spairport_network_bssid", "Unknown")).lower(),
-                            channel=ch,
-                            band=band,
-                            signal_raw=sig_raw,
-                            signal_pct=parse_signal(sig_raw),
-                            security=str(current.get("spairport_security_mode", "Unknown")),
-                            phy_mode=str(current.get("spairport_network_phymode", "Unknown")),
-                            connected=True,
+                    if not (ch == "Unknown" and sig_raw == "Unknown"):
+                        networks.append(
+                            NetworkInfo(
+                                ssid=current.get("_name", "<hidden>"),
+                                bssid=str(current.get("spairport_network_bssid", "unknown")).lower(),
+                                channel=ch,
+                                band=band,
+                                signal_raw=sig_raw,
+                                signal_pct=parse_signal(sig_raw),
+                                security=format_security(str(current.get("spairport_security_mode", "Unknown"))),
+                                phy_mode=str(current.get("spairport_network_phymode", "Unknown")),
+                                connected=True,
+                            )
                         )
-                    )
                 for net in iface.get("spairport_airport_other_local_wireless_networks", []):
                     ch, band = parse_channel_band(str(net.get("spairport_network_channel", "")))
                     sig_raw = str(net.get("spairport_signal_noise", "Unknown"))
+                    if ch == "Unknown" and sig_raw == "Unknown":
+                        continue
                     networks.append(
                         NetworkInfo(
                             ssid=net.get("_name", "<hidden>"),
-                            bssid=str(net.get("spairport_network_bssid", "Unknown")).lower(),
+                            bssid=str(net.get("spairport_network_bssid", "unknown")).lower(),
                             channel=ch,
                             band=band,
                             signal_raw=sig_raw,
                             signal_pct=parse_signal(sig_raw),
-                            security=str(net.get("spairport_security_mode", "Unknown")),
+                            security=format_security(str(net.get("spairport_security_mode", "Unknown"))),
                             phy_mode=str(net.get("spairport_network_phymode", "Unknown")),
                             connected=False,
                         )
