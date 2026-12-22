@@ -10,6 +10,8 @@ import shutil
 import statistics
 import subprocess
 import urllib.request
+import socket
+from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, deque
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -55,6 +57,7 @@ class NetworkInfo:
 class LanDevice:
     ip: str
     mac: str
+    hostname: str = "—"
     interface: str = "Unknown"
     state: str = "Active"
     mac_type: str = "Hardware OUI"
@@ -434,6 +437,27 @@ def scan_lan_devices() -> tuple[list[LanDevice], Optional[str]]:
         )
     return sorted(devices.values(), key=lambda d: ipaddress.IPv4Address(d.ip)), None
 
+_HOSTNAME_CACHE: dict[str, str] = {}
+
+
+def _resolve_one(ip: str) -> tuple[str, str]:
+    if ip in _HOSTNAME_CACHE:
+        return ip, _HOSTNAME_CACHE[ip]
+    try:
+        name = socket.gethostbyaddr(ip)[0].rstrip(".")
+    except (socket.herror, socket.gaierror, OSError):
+        name = "—"
+    _HOSTNAME_CACHE[ip] = name
+    return ip, name
+
+
+def resolve_lan_hostnames(devices: list[LanDevice]) -> None:
+    if not devices:
+        return
+    with ThreadPoolExecutor(max_workers=min(16, len(devices))) as pool:
+        results = dict(pool.map(_resolve_one, [d.ip for d in devices]))
+    for d in devices:
+        d.hostname = results.get(d.ip, "—")
 
 def ping_once(host: str) -> Optional[float]:
     if OS_NAME == "windows":
@@ -743,8 +767,7 @@ class WifiDashboard(App):
         lan_table = self.query_one("#lan-table", DataTable)
         lan_table.cursor_type = "row"
         lan_table.zebra_stripes = True
-        lan_table.add_columns("Status", "IP Address", "MAC Address", "MAC Type", "Interface", "State")
-
+        lan_table.add_columns("Status", "Name", "IP Address", "MAC Address", "MAC Type", "Interface", "State")
         self.trigger_scan()
         self.trigger_ping()
         self.set_interval(2.0, self._ping_tick)
@@ -833,6 +856,8 @@ class WifiDashboard(App):
         try:
             nets, net_err = scan_wifi()
             lan, lan_err = scan_lan_devices()
+            if not lan_err:
+                resolve_lan_hostnames(lan)
             self.call_from_thread(self._apply_scan_results, nets, net_err, lan, lan_err)
         finally:
             self.scanning = False
@@ -903,8 +928,7 @@ class WifiDashboard(App):
                 status = "[green]Known[/green]"
             else:
                 status = "[bold red]NEW[/bold red]"
-            lan_table.add_row(status, d.ip, d.mac, d.mac_type, d.interface, d.state)
-
+            lan_table.add_row(status, d.hostname, d.ip, d.mac, d.mac_type, d.interface, d.state)
         # Update top summary card
         bands = Counter(n.band for n in self.networks)
         now_str = datetime.now().strftime("%H:%M:%S")
