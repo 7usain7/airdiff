@@ -5,15 +5,20 @@ A cross-platform, local-first terminal dashboard (TUI) built with Python and [Te
 ## Features
 
 - **Live Telemetry & Sparklines:** Real-time connected signal tracking alongside continuous ping latency, jitter, and packet loss (2-second ping interval, 15-second Wi-Fi/LAN scan interval).
-- **Nearby Networks Table:** Lists nearby access points sorted by connection state and signal strength, showing SSID, BSSID, band (2.4 / 5 / 6 GHz), channel, signal, security mode, and PHY mode.
-- **Passive LAN Discovery:** Reads the local OS ARP/neighbor cache to list active LAN hosts, strips broadcast/multicast noise, and distinguishes **Hardware OUI** vs. **Randomized** (locally administered) MAC addresses.
-- **Baseline & Rogue-AP Diff:** Lock a known-good snapshot of your Wi-Fi and LAN environment to automatically flag:
+- **Nearby Networks Table:** Lists nearby access points sorted by connection state and signal strength, showing SSID, BSSID, OUI vendor, band (2.4 / 5 / 6 GHz), channel, signal, security mode, and PHY mode.
+- **Passive LAN Discovery:** Reads the local OS ARP/neighbor cache to list active LAN hosts, resolves hostnames, identifies OUI vendors, strips broadcast/multicast noise, and distinguishes **Hardware OUI** vs. **Randomized** (locally administered) MAC addresses.
+- **Baseline, Rogue-AP & MITM Diff:** Lock a SHA-256-verified snapshot of your Wi-Fi, LAN, gateway, and DNS environment (with overwrite confirmation guard) to automatically flag:
   - Security downgrades (e.g., WPA3/WPA2 switching to Open/WEP)
-  - Known SSIDs broadcasting from an unexpected BSSID (Evil Twin indicator)
-  - Channel shifts and newly appearing access points
+  - Known SSIDs broadcasting from an unexpected BSSID or mismatched OUI vendor (Evil Twin indicator)
+  - SSID lookalikes, trailing-space spoofs, and Unicode/zero-width homoglyphs
+  - Connected-AP drift and sudden RSSI spikes
+  - Default gateway IP/MAC changes and single-scan ARP spoofing conflicts (duplicate IP/MAC claims)
+  - DNS server changes and DNS hijack / captive-portal redirection to private IPs
+  - Passive deauth / jamming heuristics (correlating packet-loss bursts or disconnects with RF alerts)
   - Unknown MAC addresses or IP changes on your local LAN
+- **Persistent Alerts Log & Notifications:** Deduplicates and appends alerts/warnings to `output/alerts.jsonl` with an in-app **Alerts Log** tab and toggleable terminal bell / OS notifications (`n`).
 - **Channel Congestion View:** Per-band channel occupancy bars (2.4 GHz, 5 GHz, 6 GHz) with quick flags for Open, WEP, or TKIP networks.
-- **AI-Powered RF & Security Audit:** Sends the live RF, LAN, latency, and baseline-diff snapshot to any OpenAI-compatible LLM endpoint (defaults to local [Ollama](https://ollama.com/)) and renders a structured Markdown audit inside the dashboard.
+- **Hardened AI-Powered RF & Security Audit:** Sanitizes untrusted telemetry strings (SSIDs, hostnames) against prompt injection, warns on unencrypted remote `http://` endpoints, and renders a structured Markdown audit from any OpenAI-compatible LLM endpoint (defaults to local [Ollama](https://ollama.com/)).
 
 ## Requirements
 
@@ -41,7 +46,8 @@ python wifi_dashboard.py
 | Key | Action             | Description                                                                           |
 | :-- | :----------------- | :------------------------------------------------------------------------------------ |
 | `r` | **Rescan**         | Trigger an immediate Wi-Fi and LAN refresh                                            |
-| `b` | **Set Baseline**   | Save current APs and LAN devices to `output/baseline.json`                            |
+| `b` | **Set Baseline**   | Save current state to `output/baseline.json` (double-press to overwrite existing)     |
+| `n` | **Alert Bell**     | Cycle alert notifications: Terminal bell → Bell + OS notification → Muted             |
 | `p` | **Pause / Resume** | Freeze or resume background polling                                                   |
 | `a` | **AI Audit**       | Run an LLM audit on the current snapshot and open the **AI Audit** tab                |
 | `s` | **Save JSON**      | Export current telemetry (plus latest AI audit) to `output/snapshot_<timestamp>.json` |
@@ -53,8 +59,10 @@ Configure the ping target and LLM backend with environment variables before laun
 
 | Variable           | Default                     | Description                                                           |
 | :----------------- | :-------------------------- | :-------------------------------------------------------------------- |
-| `WIFI_PING_TARGET` | `1.1.1.1`                   | Host or IP used for continuous latency and packet-loss polling        |
-| `LLM_BASE_URL`     | `http://localhost:11434/v1` | OpenAI-compatible API base URL (Ollama, LM Studio, or cloud provider) |
+| `WIFI_PING_TARGET`    | `1.1.1.1`                   | Host or IP used for continuous latency and packet-loss polling        |
+| `WIFI_DNS_CHECK_HOST` | `example.com`               | Hostname resolved to detect DNS hijacking / captive-portal redirects  |
+| `WIFI_NOTIFY_OS`      | `0`                         | Set to `1` to enable desktop OS notifications on high-priority alerts |
+| `LLM_BASE_URL`        | `http://localhost:11434/v1` | OpenAI-compatible API base URL (Ollama, LM Studio, or cloud provider) |
 | `LLM_MODEL`        | `llama3.2`                  | Model identifier sent to `/chat/completions`                          |
 | `LLM_API_KEY`      | `ollama`                    | Bearer token for the LLM endpoint                                     |
 
@@ -87,8 +95,9 @@ python wifi_dashboard.py
 
 All saved artifacts are written locally to `./output/`:
 
-- `output/baseline.json` — Stored reference state loaded automatically on startup for rogue-AP and unknown-device diffing.
-- `output/snapshot_YYYYMMDD_HHMMSS.json` — Point-in-time export containing nearby APs, LAN devices, baseline alerts, latency stats, and the latest AI audit report.
+- `output/baseline.json` — Stored reference state (with SHA-256 integrity hash) loaded automatically on startup for rogue-AP, ARP, DNS, and unknown-device diffing.
+- `output/alerts.jsonl` — Append-only, deduplicated alert and warning timeline persisted across scans.
+- `output/snapshot_YYYYMMDD_HHMMSS.json` — Point-in-time export containing nearby APs, LAN devices, network context, baseline alerts, latency stats, and the latest AI audit report.
 
 ## Privacy & Scope
 
