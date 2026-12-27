@@ -20,7 +20,7 @@ from defensive import (
     sanitize_for_llm,
     verify_baseline_integrity,
 )
-from wifi_dashboard import LanDevice, NetworkInfo, compute_baseline_diff, security_rank
+from wifi_dashboard import LanDevice, NetworkInfo, compute_baseline_diff, render_baseline_text, security_rank
 
 
 class TestDefensiveMechanisms(unittest.TestCase):
@@ -200,6 +200,11 @@ class TestDefensiveMechanisms(unittest.TestCase):
         self.assertIn("VENDOR MISMATCH", joined)
         self.assertIn("GATEWAY MAC CHANGED", joined)
         self.assertIn("DNS SERVERS CHANGED", joined)
+
+    def test_render_baseline_text_without_saved_at_key(self) -> None:
+        # Regression test for startup when baseline.json already exists
+        rendered = render_baseline_text({"has_baseline": True, "alerts": [], "warnings": [], "info": []})
+        self.assertIn("Baseline saved: Unknown", rendered)
 
 
 if __name__ == "__main__":

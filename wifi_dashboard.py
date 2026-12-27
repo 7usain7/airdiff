@@ -680,7 +680,8 @@ def render_baseline_text(diff: dict) -> str:
         )
         return "\n".join(lines)
 
-    lines.append(f"[dim]Baseline saved: {diff['baseline_saved_at']} ({BASELINE_PATH})[/dim]\n")
+    saved_at = diff.get("baseline_saved_at") or "Unknown"
+    lines.append(f"[dim]Baseline saved: {saved_at} ({BASELINE_PATH})[/dim]\n")
 
     if diff["alerts"]:
         lines.append(f"[bold red]HIGH-PRIORITY ALERTS ({len(diff['alerts'])})[/bold red]")
@@ -808,7 +809,13 @@ class WifiDashboard(App):
         self.network_context: Optional[NetworkContext] = None
         self.baseline_integrity_error: Optional[str] = None
         self.baseline: Optional[dict] = self._load_baseline()
-        self.last_diff: dict = {"has_baseline": bool(self.baseline), "alerts": [], "warnings": [], "info": []}
+        self.last_diff: dict = {
+            "has_baseline": bool(self.baseline),
+            "baseline_saved_at": self.baseline.get("saved_at", "Unknown") if self.baseline else None,
+            "alerts": [],
+            "warnings": [],
+            "info": [],
+        }
         self.signal_history: deque[float] = deque(maxlen=40)
         self.latency_history: deque[float] = deque(maxlen=40)
         self.ping_sent = 0
