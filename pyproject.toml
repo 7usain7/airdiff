@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "airdiff"
+version = "1.0.0"
+description = "Cross-platform local-first Wi-Fi diagnostics, LAN monitor, and rogue-AP / MITM defensive dashboard"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "textual>=0.80.0",
+]
+
+[project.scripts]
+airdiff = "wifi_dashboard:main"
+
+[tool.setuptools]
+py-modules = ["wifi_dashboard", "defensive"]

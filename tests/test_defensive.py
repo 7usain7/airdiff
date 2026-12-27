@@ -5,6 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from rich.text import Text
+
 from defensive import (
     AlertLogger,
     DeauthDetector,
@@ -17,10 +19,22 @@ from defensive import (
     detect_ssid_lookalikes,
     is_insecure_remote_llm_url,
     lookup_oui_vendor,
+    render_alerts_log_text,
+    resolve_baseline_path,
     sanitize_for_llm,
+    trust_lan_device_in_baseline,
+    trust_network_in_baseline,
     verify_baseline_integrity,
 )
-from wifi_dashboard import LanDevice, NetworkInfo, compute_baseline_diff, render_baseline_text, security_rank
+from wifi_dashboard import (
+    LanDevice,
+    NetworkInfo,
+    compute_baseline_diff,
+    parse_windows_netsh_networks,
+    render_baseline_text,
+    render_congestion_text,
+    security_rank,
+)
 
 
 class TestDefensiveMechanisms(unittest.TestCase):
@@ -205,6 +219,79 @@ class TestDefensiveMechanisms(unittest.TestCase):
         # Regression test for startup when baseline.json already exists
         rendered = render_baseline_text({"has_baseline": True, "alerts": [], "warnings": [], "info": []})
         self.assertIn("Baseline saved: Unknown", rendered)
+
+    def test_rich_markup_escaping_on_malicious_ssids(self) -> None:
+        # Malicious SSIDs containing Rich markup tags must not crash Text.from_markup()
+        evil_ssid = "[/bold][red]Evil[/unknown"
+        diff = {
+            "has_baseline": True,
+            "baseline_saved_at": "2026-01-01T00:00:00Z",
+            "alerts": [f"SECURITY DOWNGRADE on '{evil_ssid}'"],
+            "warnings": [f"New AP detected: '{evil_ssid}'"],
+            "info": [f"Missing: '{evil_ssid}'"],
+        }
+        Text.from_markup(render_baseline_text(diff))
+        Text.from_markup(
+            render_congestion_text(
+                [NetworkInfo(ssid=evil_ssid, band="2.4 GHz", channel="6", security="Open")]
+            )
+        )
+        Text.from_markup(
+            render_alerts_log_text(
+                [{"timestamp_utc": "2026-01-01T00:00:00Z", "severity": "ALERT", "message": evil_ssid}],
+                Path("output/alerts.jsonl"),
+            )
+        )
+
+    def test_windows_multi_bssid_and_connected_parsing(self) -> None:
+        sample = """
+SSID 1 : CorpWiFi
+    Network type            : Infrastructure
+    Authentication          : WPA2-Personal
+    Encryption              : CCMP
+    BSSID 1                 : 78:8a:20:11:22:33
+         Signal             : 82%
+         Radio type         : 802.11ax
+         Channel            : 36
+    BSSID 2                 : b8:27:eb:aa:bb:cc
+         Signal             : 95%
+         Radio type         : 802.11n
+         Channel            : 6
+"""
+        nets = parse_windows_netsh_networks(sample, connected_bssid="78:8a:20:11:22:33")
+        self.assertEqual(len(nets), 2)
+        self.assertEqual(nets[0].bssid, "78:8a:20:11:22:33")
+        self.assertTrue(nets[0].connected)
+        self.assertEqual(nets[0].band, "5 GHz")
+        self.assertEqual(nets[1].bssid, "b8:27:eb:aa:bb:cc")
+        self.assertFalse(nets[1].connected)
+        self.assertEqual(nets[1].band, "2.4 GHz")
+
+    def test_alert_logger_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "alerts.jsonl"
+            logger = AlertLogger(log_path, cooldown_seconds=0.0, max_lines=5)
+            for i in range(10):
+                logger.record("ALERT", f"Alert {i}", now=float(i))
+            lines = log_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 5)
+            self.assertEqual(json.loads(lines[-1])["message"], "Alert 9")
+
+    def test_profiles_and_incremental_trust(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            self.assertEqual(resolve_baseline_path(out, "default"), out / "baseline.json")
+            self.assertEqual(resolve_baseline_path(out, "Home Wi-Fi!"), out / "baselines" / "Home_Wi-Fi.json")
+
+            base = {"saved_at": "2026-01-01T00:00:00Z", "networks": [], "lan_devices": []}
+            base["integrity_sha256"] = compute_baseline_hash(base)
+
+            base = trust_lan_device_in_baseline(base, {"ip": "192.168.1.42", "mac": "aa:bb:cc:dd:ee:ff"})
+            base = trust_network_in_baseline(base, {"ssid": "Home", "bssid": "78:8a:20:11:22:33"})
+            ok, err = verify_baseline_integrity(base)
+            self.assertTrue(ok, err)
+            self.assertEqual(len(base["lan_devices"]), 1)
+            self.assertEqual(len(base["networks"]), 1)
 
 
 if __name__ == "__main__":

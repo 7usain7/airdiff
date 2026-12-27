@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import tempfile
 import ipaddress
 import json
@@ -9,6 +10,7 @@ import re
 import shutil
 import statistics
 import subprocess
+import sys
 import time
 import urllib.request
 import socket
@@ -18,6 +20,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+
+from rich.markup import escape as escape_markup
 
 from defensive import (
     AlertLogger,
@@ -33,8 +37,11 @@ from defensive import (
     is_insecure_remote_llm_url,
     lookup_oui_vendor,
     render_alerts_log_text,
+    resolve_baseline_path,
     sanitize_for_llm,
     trigger_alert_notification,
+    trust_lan_device_in_baseline,
+    trust_network_in_baseline,
     verify_baseline_integrity,
 )
 
@@ -45,6 +52,7 @@ from textual.widgets import (
     DataTable,
     Footer,
     Header,
+    Input,
     Markdown,
     Sparkline,
     Static,
@@ -349,37 +357,75 @@ def scan_linux() -> tuple[list[NetworkInfo], Optional[str]]:
     return networks, None
 
 
+def parse_windows_netsh_networks(
+    out: str, connected_bssid: Optional[str] = None
+) -> list[NetworkInfo]:
+    """Parses `netsh wlan show networks mode=bssid`, emitting one NetworkInfo per BSSID."""
+    networks: list[NetworkInfo] = []
+    cur_ssid: Optional[str] = None
+    cur_security: str = "Unknown"
+    cur_entry: Optional[NetworkInfo] = None
+    conn_mac = normalize_mac(connected_bssid) if connected_bssid else None
+
+    def flush_entry() -> None:
+        nonlocal cur_entry
+        if cur_entry is not None:
+            networks.append(cur_entry)
+            cur_entry = None
+
+    for raw_line in out.splitlines():
+        line = raw_line.strip()
+        if re.match(r"^SSID\s+\d+\s*:", line):
+            flush_entry()
+            cur_ssid = line.split(":", 1)[1].strip() or "<hidden>"
+            cur_security = "Unknown"
+        elif cur_ssid is not None and ":" in line:
+            key, val = [x.strip() for x in line.split(":", 1)]
+            k = key.lower()
+            if "authentication" in k:
+                cur_security = val
+            elif re.match(r"^bssid\s+\d+$", k):
+                flush_entry()
+                bssid = normalize_mac(val) or val.lower()
+                cur_entry = NetworkInfo(
+                    ssid=cur_ssid,
+                    bssid=bssid,
+                    security=cur_security,
+                    connected=bool(conn_mac and bssid == conn_mac),
+                )
+            elif cur_entry is not None:
+                if k == "signal":
+                    cur_entry.signal_raw = val
+                    cur_entry.signal_pct = parse_signal(val)
+                elif k == "channel":
+                    cur_entry.channel, cur_entry.band = parse_channel_band(val)
+                elif "radio type" in k:
+                    cur_entry.phy_mode = val
+    flush_entry()
+    return networks
+
+
+def _get_windows_connected_bssid() -> Optional[str]:
+    code, out, _ = run_cmd(["netsh", "wlan", "show", "interfaces"], timeout=8)
+    if code != 0:
+        return None
+    for line in out.splitlines():
+        s = line.strip()
+        if ":" in s:
+            k, v = [x.strip() for x in s.split(":", 1)]
+            if k.lower() in ("bssid", "ap bssid"):
+                mac = normalize_mac(v)
+                if mac:
+                    return mac
+    return None
+
+
 def scan_windows() -> tuple[list[NetworkInfo], Optional[str]]:
     code, out, err = run_cmd(["netsh", "wlan", "show", "networks", "mode=bssid"])
     if code != 0:
         return [], err or "netsh failed (check Location Services)"
-
-    networks: list[NetworkInfo] = []
-    current: Optional[NetworkInfo] = None
-    for raw_line in out.splitlines():
-        line = raw_line.strip()
-        if re.match(r"^SSID\s+\d+\s*:", line):
-            if current:
-                networks.append(current)
-            ssid = line.split(":", 1)[1].strip() or "<hidden>"
-            current = NetworkInfo(ssid=ssid)
-        elif current and ":" in line:
-            key, val = [x.strip() for x in line.split(":", 1)]
-            k = key.lower()
-            if "authentication" in k:
-                current.security = val
-            elif re.match(r"^bssid\s+\d+$", k) and current.bssid == "Unknown":
-                current.bssid = normalize_mac(val) or val.lower()
-            elif k == "signal" and current.signal_raw == "Unknown":
-                current.signal_raw = val
-                current.signal_pct = parse_signal(val)
-            elif k == "channel" and current.channel == "Unknown":
-                current.channel, current.band = parse_channel_band(val)
-            elif "radio type" in k and current.phy_mode == "Unknown":
-                current.phy_mode = val
-    if current:
-        networks.append(current)
-    return networks, None
+    connected_bssid = _get_windows_connected_bssid()
+    return parse_windows_netsh_networks(out, connected_bssid=connected_bssid), None
 
 
 def scan_wifi() -> tuple[list[NetworkInfo], Optional[str]]:
@@ -647,31 +693,35 @@ def compute_baseline_diff(
     }
 
 
-def render_baseline_text(diff: dict) -> str:
+def render_baseline_text(diff: dict, baseline_path: Path = BASELINE_PATH, profile: str = "default") -> str:
     lines: list[str] = []
+    safe_path = escape_markup(str(baseline_path))
+    safe_profile = escape_markup(profile)
     ctx = diff.get("network_context") or {}
     if ctx:
-        gw = ctx.get("gateway_ip") or "Unknown"
-        gw_mac = ctx.get("gateway_mac") or "Unknown"
-        dns_list = ", ".join(ctx.get("dns_servers") or []) or "Unknown"
-        lines.append(f"[dim]Gateway: {gw} ({gw_mac}) • DNS: {dns_list}[/dim]")
+        gw = escape_markup(str(ctx.get("gateway_ip") or "Unknown"))
+        gw_mac = escape_markup(str(ctx.get("gateway_mac") or "Unknown"))
+        dns_list = escape_markup(", ".join(ctx.get("dns_servers") or []) or "Unknown")
+        lines.append(f"[dim]Profile: {safe_profile} • Gateway: {gw} ({gw_mac}) • DNS: {dns_list}[/dim]")
+    else:
+        lines.append(f"[dim]Profile: {safe_profile}[/dim]")
 
     if not diff.get("has_baseline"):
         if diff.get("alerts"):
             lines.append("")
             lines.append(f"[bold red]ACTIVE ALERTS (NO BASELINE) ({len(diff['alerts'])})[/bold red]")
             for item in diff["alerts"]:
-                lines.append(f"  [red]▲[/red] {item}")
+                lines.append(f"  [red]▲[/red] {escape_markup(str(item))}")
         if diff.get("warnings"):
             lines.append("")
             lines.append(f"[bold yellow]WARNINGS ({len(diff['warnings'])})[/bold yellow]")
             for item in diff["warnings"]:
-                lines.append(f"  [yellow]•[/yellow] {item}")
+                lines.append(f"  [yellow]•[/yellow] {escape_markup(str(item))}")
         lines.append("")
         lines.append(
             "[bold yellow]No baseline saved yet.[/bold yellow]\n\n"
             "Press [bold cyan]b[/bold cyan] once your initial scan completes to save "
-            f"[dim]{BASELINE_PATH}[/dim].\n"
+            f"[dim]{safe_path}[/dim].\n"
             "Future scans will automatically flag:\n"
             "• Security downgrades, Evil Twin BSSIDs, OUI vendor mismatches & SSID lookalikes\n"
             "• Default gateway MAC changes, ARP spoofing conflicts & DNS server/hijack changes\n"
@@ -680,13 +730,13 @@ def render_baseline_text(diff: dict) -> str:
         )
         return "\n".join(lines)
 
-    saved_at = diff.get("baseline_saved_at") or "Unknown"
-    lines.append(f"[dim]Baseline saved: {saved_at} ({BASELINE_PATH})[/dim]\n")
+    saved_at = escape_markup(str(diff.get("baseline_saved_at") or "Unknown"))
+    lines.append(f"[dim]Baseline saved: {saved_at} ({safe_path})[/dim]\n")
 
     if diff["alerts"]:
         lines.append(f"[bold red]HIGH-PRIORITY ALERTS ({len(diff['alerts'])})[/bold red]")
         for item in diff["alerts"]:
-            lines.append(f"  [red]▲[/red] {item}")
+            lines.append(f"  [red]▲[/red] {escape_markup(str(item))}")
         lines.append("")
     else:
         lines.append("[bold green]✓ No high-priority rogue-AP, ARP, DNS, or unknown-device alerts.[/bold green]\n")
@@ -694,13 +744,13 @@ def render_baseline_text(diff: dict) -> str:
     if diff["warnings"]:
         lines.append(f"[bold yellow]CHANGES & WARNINGS ({len(diff['warnings'])})[/bold yellow]")
         for item in diff["warnings"]:
-            lines.append(f"  [yellow]•[/yellow] {item}")
+            lines.append(f"  [yellow]•[/yellow] {escape_markup(str(item))}")
         lines.append("")
 
     if diff["info"]:
         lines.append(f"[bold cyan]NOT CURRENTLY SEEN ({len(diff['info'])})[/bold cyan]")
         for item in diff["info"][:15]:
-            lines.append(f"  [dim]-[/dim] {item}")
+            lines.append(f"  [dim]-[/dim] {escape_markup(str(item))}")
 
     return "\n".join(lines)
 
@@ -722,10 +772,14 @@ def render_congestion_text(networks: list[NetworkInfo]) -> str:
         for ch, cnt in sorted(counts.items(), key=lambda x: int(x[0]) if x[0].isdigit() else 999):
             bar = "█" * min(cnt * 2, 30)
             color = "red" if cnt >= 5 else "yellow" if cnt >= 3 else "green"
-            lines.append(f"  Ch {ch:>3} │ [{color}]{bar}[/{color}] ({cnt} AP{'s' if cnt != 1 else ''})")
+            lines.append(f"  Ch {escape_markup(ch):>3} │ [{color}]{bar}[/{color}] ({cnt} AP{'s' if cnt != 1 else ''})")
         lines.append("")
 
-    weak = [n.ssid for n in networks if any(k in n.security.lower() for k in ("open", "none", "wep", "tkip"))]
+    weak = [
+        escape_markup(n.ssid)
+        for n in networks
+        if any(k in n.security.lower() for k in ("open", "none", "wep", "tkip"))
+    ]
     if weak:
         lines.append(f"[bold red]Weak/Open APs detected:[/bold red] {', '.join(weak[:8])}")
     else:
@@ -782,6 +836,14 @@ class WifiDashboard(App):
     DataTable {
         height: 1fr;
     }
+    #filter-bar {
+        height: 3;
+        margin: 0 1;
+        display: none;
+    }
+    #filter-bar.visible {
+        display: block;
+    }
     #congestion-box, #baseline-box, #alerts-box, #ai-scroll {
         padding: 1 2;
         height: 1fr;
@@ -791,6 +853,9 @@ class WifiDashboard(App):
     BINDINGS = [
         ("r", "rescan", "Rescan"),
         ("b", "save_baseline", "Set Baseline"),
+        ("t", "trust_selected", "Trust Row"),
+        ("slash", "focus_filter", "Filter"),
+        ("escape", "clear_filter", "Clear Filter"),
         ("n", "toggle_alerts", "Alert Bell"),
         ("p", "toggle_pause", "Pause/Resume"),
         ("a", "run_ai_audit", "AI Audit"),
@@ -798,14 +863,30 @@ class WifiDashboard(App):
         ("q", "quit", "Quit"),
     ]
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        profile: str = "default",
+        ping_target: str = PING_TARGET,
+        scan_interval: float = 15.0,
+        os_notify: bool = NOTIFY_OS_DEFAULT,
+    ) -> None:
         super().__init__()
+        self.profile_mode = profile or "default"
+        self.active_profile = "default" if self.profile_mode == "auto" else self.profile_mode
+        self.baseline_path = resolve_baseline_path(OUTPUT_DIR, self.active_profile)
+        self.ping_target = ping_target
+        self.scan_interval = max(3.0, float(scan_interval))
+        self.sub_title = f"{platform.system()} • Profile: {self.active_profile} • Target: {self.ping_target}"
+
         self.paused = False
         self.scanning = False
         self.pinging = False
         self.ai_running = False
         self.networks: list[NetworkInfo] = []
+        self.filtered_networks: list[NetworkInfo] = []
         self.lan_devices: list[LanDevice] = []
+        self.filtered_lan_devices: list[LanDevice] = []
+        self.filter_query: str = ""
         self.network_context: Optional[NetworkContext] = None
         self.baseline_integrity_error: Optional[str] = None
         self.baseline: Optional[dict] = self._load_baseline()
@@ -824,20 +905,38 @@ class WifiDashboard(App):
         self.deauth_detector = DeauthDetector()
         self.alert_logger = AlertLogger(ALERTS_LOG_PATH)
         self.bell_enabled = True
-        self.os_notify_enabled = NOTIFY_OS_DEFAULT
+        self.os_notify_enabled = os_notify
         self._baseline_confirm_until: float = 0.0
 
     def _load_baseline(self) -> Optional[dict]:
-        if not BASELINE_PATH.exists():
+        if not self.baseline_path.exists():
+            self.baseline_integrity_error = None
             return None
         try:
-            data = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
+            data = json.loads(self.baseline_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            self.baseline_integrity_error = "Baseline file could not be parsed (corrupted JSON)."
+            self.baseline_integrity_error = f"Baseline file ({self.baseline_path}) could not be parsed (corrupted JSON)."
             return None
         ok, err = verify_baseline_integrity(data)
         self.baseline_integrity_error = None if ok else err
         return data
+
+    def _maybe_switch_auto_profile(self, nets: list[NetworkInfo]) -> None:
+        if self.profile_mode != "auto":
+            return
+        connected = next((n for n in nets if n.connected), None)
+        if not connected or connected.ssid in ("<redacted>", "<hidden>", ""):
+            return
+        if connected.ssid != self.active_profile:
+            self.active_profile = connected.ssid
+            self.baseline_path = resolve_baseline_path(OUTPUT_DIR, self.active_profile)
+            self.baseline = self._load_baseline()
+            self._update_subtitle()
+            self.notify(f"Switched baseline profile to '{escape_markup(self.active_profile)}'.")
+
+    def _update_subtitle(self) -> None:
+        state = " • Paused" if self.paused else ""
+        self.sub_title = f"{platform.system()} • Profile: {self.active_profile} • Target: {self.ping_target}{state}"
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -847,13 +946,19 @@ class WifiDashboard(App):
                 yield Static("Waiting for scan...", id="signal-label", classes="metric-value")
                 yield Sparkline([], id="signal-spark", summary_function=max)
             with Vertical(classes="metric-card"):
-                yield Static(f"LATENCY ({PING_TARGET})", classes="metric-title")
+                yield Static(f"LATENCY ({escape_markup(self.ping_target)})", classes="metric-title")
                 yield Static("Measuring...", id="latency-label", classes="metric-value")
                 yield Sparkline([], id="latency-spark", summary_function=max)
             with Vertical(classes="metric-card"):
                 yield Static("ENVIRONMENT & ALERTS", classes="metric-title")
                 yield Static("Initializing...", id="env-label", classes="metric-value")
-                yield Static("Press [bold]b[/bold] baseline • [bold]a[/bold] AI audit", id="alert-label")
+                yield Static("Press [bold]b[/bold] baseline • [bold]t[/bold] trust • [bold]/[/bold] filter", id="alert-label")
+
+        yield Input(
+            placeholder="Filter SSID, BSSID, IP, MAC, vendor... (Esc to clear)",
+            id="filter-bar",
+            disabled=True,
+        )
 
         with TabbedContent(initial="tab-networks"):
             with TabPane("Nearby Networks", id="tab-networks"):
@@ -862,7 +967,10 @@ class WifiDashboard(App):
                 yield DataTable(id="lan-table")
             with TabPane("Baseline Diff", id="tab-baseline"):
                 with VerticalScroll():
-                    yield Static(render_baseline_text(self.last_diff), id="baseline-box")
+                    yield Static(
+                        render_baseline_text(self.last_diff, self.baseline_path, self.active_profile),
+                        id="baseline-box",
+                    )
             with TabPane("Alerts Log", id="tab-alerts"):
                 with VerticalScroll():
                     yield Static(
@@ -891,11 +999,11 @@ class WifiDashboard(App):
         lan_table.zebra_stripes = True
         lan_table.add_columns("Status", "Name", "IP Address", "MAC Address", "Vendor", "MAC Type", "Interface", "State")
         if self.baseline_integrity_error:
-            self.notify(self.baseline_integrity_error, severity="error")
+            self.notify(escape_markup(self.baseline_integrity_error), severity="error")
         self.trigger_scan()
         self.trigger_ping()
         self.set_interval(2.0, self._ping_tick)
-        self.set_interval(15.0, self._scan_tick)
+        self.set_interval(self.scan_interval, self._scan_tick)
 
     def _ping_tick(self) -> None:
         if not self.paused and not self.pinging:
@@ -944,9 +1052,68 @@ class WifiDashboard(App):
         new_baseline["integrity_sha256"] = compute_baseline_hash(new_baseline)
         self.baseline = new_baseline
         self.baseline_integrity_error = None
-        BASELINE_PATH.write_text(json.dumps(self.baseline, indent=2), encoding="utf-8")
+        self.baseline_path.parent.mkdir(parents=True, exist_ok=True)
+        self.baseline_path.write_text(json.dumps(self.baseline, indent=2), encoding="utf-8")
         self._refresh_baseline_views()
-        self.notify(f"Baseline saved ({len(self.networks)} APs, {len(self.lan_devices)} LAN devices).")
+        self.notify(
+            f"Baseline saved to {escape_markup(str(self.baseline_path))} "
+            f"({len(self.networks)} APs, {len(self.lan_devices)} LAN devices)."
+        )
+
+    def action_trust_selected(self) -> None:
+        if not self.baseline:
+            self.notify("Create a baseline first with 'b' before trusting individual rows.", severity="warning")
+            return
+        active_tab = self.query_one(TabbedContent).active
+        if active_tab == "tab-lan":
+            table = self.query_one("#lan-table", DataTable)
+            idx = table.cursor_row
+            if idx < 0 or idx >= len(self.filtered_lan_devices):
+                self.notify("Select a LAN device row first.", severity="warning")
+                return
+            dev = self.filtered_lan_devices[idx]
+            self.baseline = trust_lan_device_in_baseline(self.baseline, asdict(dev))
+            self.baseline_path.write_text(json.dumps(self.baseline, indent=2), encoding="utf-8")
+            self._refresh_baseline_views()
+            self.notify(f"Trusted LAN device {escape_markup(dev.ip)} ({escape_markup(dev.mac)}).")
+        elif active_tab == "tab-networks":
+            table = self.query_one("#net-table", DataTable)
+            idx = table.cursor_row
+            if idx < 0 or idx >= len(self.filtered_networks):
+                self.notify("Select a Wi-Fi network row first.", severity="warning")
+                return
+            net = self.filtered_networks[idx]
+            self.baseline = trust_network_in_baseline(self.baseline, asdict(net))
+            self.baseline_path.write_text(json.dumps(self.baseline, indent=2), encoding="utf-8")
+            self._refresh_baseline_views()
+            self.notify(f"Trusted AP '{escape_markup(net.ssid)}' ({escape_markup(net.bssid)}).")
+        else:
+            self.notify("Switch to 'Nearby Networks' or 'LAN Devices' to trust a selected row.")
+
+    def action_focus_filter(self) -> None:
+        bar = self.query_one("#filter-bar", Input)
+        bar.disabled = False
+        bar.add_class("visible")
+        bar.focus()
+
+    def action_clear_filter(self) -> None:
+        bar = self.query_one("#filter-bar", Input)
+        if bar.value or bar.has_class("visible"):
+            bar.value = ""
+            self.filter_query = ""
+            bar.remove_class("visible")
+            bar.disabled = True
+            self._populate_tables()
+            self.set_focus(None)
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "filter-bar":
+            self.filter_query = event.value.strip().lower()
+            self._populate_tables()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "filter-bar":
+            self.set_focus(None)
 
     def action_toggle_alerts(self) -> None:
         if self.bell_enabled and not self.os_notify_enabled:
@@ -965,7 +1132,7 @@ class WifiDashboard(App):
     def action_toggle_pause(self) -> None:
         self.paused = not self.paused
         state = "Paused" if self.paused else "Resumed"
-        self.sub_title = f"{platform.system()} • Target: {PING_TARGET} • {state}"
+        self._update_subtitle()
         self.notify(f"Live polling {state.lower()}.")
 
     def action_save_snapshot(self) -> None:
@@ -996,18 +1163,73 @@ class WifiDashboard(App):
         return {
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "os": OS_NAME,
+            "profile": self.active_profile,
             "network_context": asdict(self.network_context) if self.network_context else None,
             "networks": [asdict(n) for n in self.networks],
             "lan_devices": [asdict(d) for d in self.lan_devices],
             "baseline_diff": self.last_diff,
             "latency": {
-                "target": PING_TARGET,
+                "target": self.ping_target,
                 "samples": len(rtts),
                 "avg_ms": round(statistics.mean(rtts), 2) if rtts else None,
                 "jitter_ms": round(statistics.stdev(rtts), 2) if len(rtts) > 1 else 0.0,
                 "packet_loss_pct": loss_pct,
             },
         }
+
+    def _populate_tables(self) -> None:
+        q = self.filter_query
+        net_table = self.query_one("#net-table", DataTable)
+        net_table.clear()
+        self.filtered_networks = [
+            n
+            for n in self.networks
+            if not q
+            or q in f"{n.ssid} {n.bssid} {n.vendor} {n.band} {n.channel} {n.security} {n.phy_mode}".lower()
+        ]
+        for n in self.filtered_networks:
+            net_table.add_row(
+                "●" if n.connected else "",
+                escape_markup(n.ssid),
+                escape_markup(n.bssid),
+                escape_markup(n.vendor),
+                escape_markup(n.band),
+                escape_markup(n.channel),
+                escape_markup(n.signal_raw),
+                escape_markup(n.security),
+                escape_markup(n.phy_mode),
+            )
+
+        base_macs = (
+            {d.get("mac", "").lower() for d in self.baseline.get("lan_devices", [])}
+            if self.baseline
+            else None
+        )
+        lan_table = self.query_one("#lan-table", DataTable)
+        lan_table.clear()
+        self.filtered_lan_devices = [
+            d
+            for d in self.lan_devices
+            if not q
+            or q in f"{d.hostname} {d.ip} {d.mac} {d.vendor} {d.mac_type} {d.interface} {d.state}".lower()
+        ]
+        for d in self.filtered_lan_devices:
+            if base_macs is None:
+                status = "[dim]—[/dim]"
+            elif d.mac in base_macs:
+                status = "[green]Known[/green]"
+            else:
+                status = "[bold red]NEW[/bold red]"
+            lan_table.add_row(
+                status,
+                escape_markup(d.hostname),
+                escape_markup(d.ip),
+                escape_markup(d.mac),
+                escape_markup(d.vendor),
+                escape_markup(d.mac_type),
+                escape_markup(d.interface),
+                escape_markup(d.state),
+            )
 
     # ---------- Background Workers ----------
     @work(thread=True)
@@ -1040,25 +1262,11 @@ class WifiDashboard(App):
             self.network_context = ctx
 
         if net_err:
-            self.notify(f"Wi-Fi scan: {net_err}", severity="error")
+            self.notify(f"Wi-Fi scan: {escape_markup(net_err)}", severity="error")
         else:
             nets.sort(key=lambda n: (not n.connected, -(n.signal_pct or -1)))
             self.networks = nets
-
-            net_table = self.query_one("#net-table", DataTable)
-            net_table.clear()
-            for n in nets:
-                net_table.add_row(
-                    "●" if n.connected else "",
-                    n.ssid,
-                    n.bssid,
-                    n.vendor,
-                    n.band,
-                    n.channel,
-                    n.signal_raw,
-                    n.security,
-                    n.phy_mode,
-                )
+            self._maybe_switch_auto_profile(nets)
 
             connected = next((n for n in nets if n.connected), None)
             self.deauth_detector.record_connection_state(connected is not None)
@@ -1067,7 +1275,8 @@ class WifiDashboard(App):
                     self.signal_history.append(float(connected.signal_pct))
                     self.query_one("#signal-spark", Sparkline).data = list(self.signal_history)
                 self.query_one("#signal-label", Static).update(
-                    f"[bold green]{connected.ssid}[/bold green] • {connected.signal_raw} (Ch {connected.channel})"
+                    f"[bold green]{escape_markup(connected.ssid)}[/bold green] • "
+                    f"{escape_markup(connected.signal_raw)} (Ch {escape_markup(connected.channel)})"
                 )
             else:
                 self.query_one("#signal-label", Static).update("[yellow]Not connected / info hidden[/yellow]")
@@ -1075,7 +1284,7 @@ class WifiDashboard(App):
             self.query_one("#congestion-box", Static).update(render_congestion_text(nets))
 
         if lan_err:
-            self.notify(f"LAN scan: {lan_err}", severity="warning")
+            self.notify(f"LAN scan: {escape_markup(lan_err)}", severity="warning")
         else:
             self.lan_devices = lan
 
@@ -1094,7 +1303,9 @@ class WifiDashboard(App):
             ping_healthy=ping_healthy,
             baseline_integrity_error=self.baseline_integrity_error,
         )
-        self.query_one("#baseline-box", Static).update(render_baseline_text(self.last_diff))
+        self.query_one("#baseline-box", Static).update(
+            render_baseline_text(self.last_diff, self.baseline_path, self.active_profile)
+        )
 
         # Log newly emitted alerts & warnings (deduplicated) and trigger optional bell/OS alert
         new_high_alerts: list[str] = []
@@ -1111,28 +1322,13 @@ class WifiDashboard(App):
                 bell=self.bell_enabled,
                 os_notify=self.os_notify_enabled,
             )
-            self.notify(f"ALERT: {new_high_alerts[0][:100]}", severity="error")
+            self.notify(f"ALERT: {escape_markup(new_high_alerts[0][:100])}", severity="error")
 
         self.query_one("#alerts-box", Static).update(
             render_alerts_log_text(self.alert_logger.timeline, ALERTS_LOG_PATH)
         )
 
-        # Populate LAN table with baseline status
-        base_macs = (
-            {d.get("mac", "").lower() for d in self.baseline.get("lan_devices", [])}
-            if self.baseline
-            else None
-        )
-        lan_table = self.query_one("#lan-table", DataTable)
-        lan_table.clear()
-        for d in self.lan_devices:
-            if base_macs is None:
-                status = "[dim]—[/dim]"
-            elif d.mac in base_macs:
-                status = "[green]Known[/green]"
-            else:
-                status = "[bold red]NEW[/bold red]"
-            lan_table.add_row(status, d.hostname, d.ip, d.mac, d.vendor, d.mac_type, d.interface, d.state)
+        self._populate_tables()
         # Update top summary card
         bands = Counter(n.band for n in self.networks)
         now_str = datetime.now().strftime("%H:%M:%S")
@@ -1160,7 +1356,7 @@ class WifiDashboard(App):
     def trigger_ping(self) -> None:
         self.pinging = True
         try:
-            rtt = ping_once(PING_TARGET)
+            rtt = ping_once(self.ping_target)
             self.call_from_thread(self._apply_ping_result, rtt)
         finally:
             self.pinging = False
@@ -1263,5 +1459,184 @@ class WifiDashboard(App):
         self.notify("AI audit complete.")
 
 
+def _perform_headless_scan(
+    profile: str,
+    ping_target: str,
+    alert_logger: AlertLogger,
+    deauth_detector: DeauthDetector,
+    os_notify: bool,
+) -> tuple[dict, int]:
+    nets, net_err = scan_wifi()
+    if not net_err:
+        for n in nets:
+            n.vendor = lookup_oui_vendor(n.bssid)
+    lan, lan_err = scan_lan_devices()
+    if not lan_err:
+        for d in lan:
+            d.vendor = lookup_oui_vendor(d.mac)
+        resolve_lan_hostnames(lan)
+    ctx = collect_network_context(lan)
+    rtt = ping_once(ping_target)
+    deauth_detector.record_ping(rtt is not None)
+    connected = next((n for n in nets if n.connected), None)
+    deauth_detector.record_connection_state(connected is not None)
+
+    active_profile = profile
+    if profile == "auto" and connected and connected.ssid not in ("<redacted>", "<hidden>", ""):
+        active_profile = connected.ssid
+    elif profile == "auto":
+        active_profile = "default"
+
+    baseline_path = resolve_baseline_path(OUTPUT_DIR, active_profile)
+    baseline: Optional[dict] = None
+    integrity_err: Optional[str] = None
+    if baseline_path.exists():
+        try:
+            baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+            ok, err = verify_baseline_integrity(baseline)
+            if not ok:
+                integrity_err = err
+        except (OSError, json.JSONDecodeError):
+            integrity_err = f"Baseline file ({baseline_path}) could not be parsed."
+
+    diff = compute_baseline_diff(
+        baseline,
+        nets,
+        lan,
+        live_ctx=ctx,
+        deauth_detector=deauth_detector,
+        ping_healthy=(rtt is not None),
+        baseline_integrity_error=integrity_err,
+    )
+
+    new_alerts: list[str] = []
+    for msg in diff.get("alerts", []):
+        if alert_logger.record("ALERT", msg):
+            new_alerts.append(msg)
+    for msg in diff.get("warnings", []):
+        alert_logger.record("WARN", msg)
+
+    if new_alerts:
+        trigger_alert_notification("AirDiff Security Alert", new_alerts[0], bell=False, os_notify=os_notify)
+
+    snapshot = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "os": OS_NAME,
+        "profile": active_profile,
+        "baseline_path": str(baseline_path),
+        "errors": {"wifi": net_err, "lan": lan_err},
+        "network_context": asdict(ctx),
+        "ping_ms": rtt,
+        "networks_count": len(nets),
+        "lan_devices_count": len(lan),
+        "baseline_diff": diff,
+    }
+    exit_code = 2 if diff.get("alerts") else 0
+    return snapshot, exit_code
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="airdiff",
+        description="Wi-Fi Live Diagnostics, LAN & Rogue-AP Defensive Monitor",
+    )
+    parser.add_argument(
+        "--profile",
+        default=os.getenv("WIFI_PROFILE", "default"),
+        help="Baseline profile name (e.g. 'home', 'office', 'auto', or 'default')",
+    )
+    parser.add_argument(
+        "--ping-target",
+        default=PING_TARGET,
+        help=f"Host or IP for latency polling (default: {PING_TARGET})",
+    )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=15.0,
+        help="Scan interval in seconds (default: 15)",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single headless scan and exit (exit code 2 if high-priority alerts found)",
+    )
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="Run continuous headless background monitoring (logs to output/alerts.jsonl)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="With --once, output full JSON snapshot to stdout",
+    )
+    parser.add_argument(
+        "--notify-os",
+        action="store_true",
+        default=NOTIFY_OS_DEFAULT,
+        help="Enable desktop OS notifications on high-priority alerts",
+    )
+    args = parser.parse_args(argv)
+
+    if args.once or args.watch:
+        alert_logger = AlertLogger(ALERTS_LOG_PATH)
+        deauth_detector = DeauthDetector()
+        if args.once:
+            snapshot, code = _perform_headless_scan(
+                args.profile, args.ping_target, alert_logger, deauth_detector, args.notify_os
+            )
+            if args.json:
+                print(json.dumps(snapshot, indent=2))
+            else:
+                diff = snapshot["baseline_diff"]
+                print(
+                    f"[AirDiff] Profile: {snapshot['profile']} | "
+                    f"APs: {snapshot['networks_count']} | LAN: {snapshot['lan_devices_count']} | "
+                    f"Ping: {snapshot['ping_ms']} ms"
+                )
+                for a in diff.get("alerts", []):
+                    print(f"  [ALERT] {a}")
+                for w in diff.get("warnings", []):
+                    print(f"  [WARN ] {w}")
+                if not diff.get("alerts") and not diff.get("warnings"):
+                    print("  [OK] No anomalies detected.")
+            return code
+
+        # Continuous headless watch mode
+        interval = max(3.0, args.interval)
+        print(
+            f"[AirDiff Watch] Profile={args.profile} Interval={interval}s "
+            f"Log={ALERTS_LOG_PATH} (Ctrl+C to stop)",
+            flush=True,
+        )
+        try:
+            while True:
+                snapshot, _ = _perform_headless_scan(
+                    args.profile, args.ping_target, alert_logger, deauth_detector, args.notify_os
+                )
+                ts = snapshot["timestamp_utc"][:19].replace("T", " ")
+                diff = snapshot["baseline_diff"]
+                print(
+                    f"[{ts}] APs={snapshot['networks_count']} LAN={snapshot['lan_devices_count']} "
+                    f"Alerts={len(diff.get('alerts', []))} Warns={len(diff.get('warnings', []))}",
+                    flush=True,
+                )
+                for a in diff.get("alerts", []):
+                    print(f"  [ALERT] {a}", flush=True)
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            print("\n[AirDiff Watch] Stopped.")
+            return 0
+
+    WifiDashboard(
+        profile=args.profile,
+        ping_target=args.ping_target,
+        scan_interval=args.interval,
+        os_notify=args.notify_os,
+    ).run()
+    return 0
+
+
 if __name__ == "__main__":
-    WifiDashboard().run()
+    raise SystemExit(main())

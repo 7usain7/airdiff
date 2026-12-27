@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
 
+from rich.markup import escape as escape_markup
+
 OS_NAME = platform.system().lower()
 DNS_CHECK_HOST = os.getenv("WIFI_DNS_CHECK_HOST", "example.com")
 
@@ -722,11 +724,17 @@ class DeauthDetector:
 # Persistent Alert Logger & Notifications
 # ========================================
 class AlertLogger:
-    """Deduplicates alerts with a cooldown and appends them to alerts.jsonl."""
+    """Deduplicates alerts with a cooldown and appends them to alerts.jsonl with rotation."""
 
-    def __init__(self, log_path: Path, cooldown_seconds: float = 300.0) -> None:
+    def __init__(
+        self,
+        log_path: Path,
+        cooldown_seconds: float = 300.0,
+        max_lines: int = 2000,
+    ) -> None:
         self.log_path = log_path
         self.cooldown_seconds = cooldown_seconds
+        self.max_lines = max_lines
         self._last_logged: dict[tuple[str, str], float] = {}
         self.timeline: list[dict[str, Any]] = []
         self._load_recent()
@@ -740,6 +748,17 @@ class AlertLogger:
                 if line.strip():
                     self.timeline.append(json.loads(line))
         except (OSError, json.JSONDecodeError):
+            pass
+
+    def _rotate_if_needed(self) -> None:
+        try:
+            if not self.log_path.exists():
+                return
+            lines = self.log_path.read_text(encoding="utf-8").splitlines()
+            if len(lines) > self.max_lines:
+                trimmed = lines[-self.max_lines :]
+                self.log_path.write_text("\n".join(trimmed) + "\n", encoding="utf-8")
+        except OSError:
             pass
 
     def record(self, severity: str, message: str, now: Optional[float] = None) -> bool:
@@ -763,6 +782,7 @@ class AlertLogger:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             with self.log_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry) + "\n")
+            self._rotate_if_needed()
         except OSError:
             pass
         return True
@@ -852,18 +872,58 @@ def verify_baseline_integrity(baseline: dict) -> tuple[bool, Optional[str]]:
     return True, None
 
 
+def resolve_baseline_path(output_dir: Path, profile: str = "default") -> Path:
+    """Returns baseline file path for a profile ('default' stays backwards-compatible)."""
+    clean = re.sub(r"[^a-zA-Z0-9._-]+", "_", (profile or "default").strip()).strip("._-")
+    if not clean or clean.lower() == "default":
+        return output_dir / "baseline.json"
+    baselines_dir = output_dir / "baselines"
+    baselines_dir.mkdir(parents=True, exist_ok=True)
+    return baselines_dir / f"{clean}.json"
+
+
+def trust_lan_device_in_baseline(baseline: dict, device_dict: dict) -> dict:
+    """Adds or updates a single LAN device in the baseline and refreshes integrity hash."""
+    updated = json.loads(json.dumps(baseline))
+    mac = (device_dict.get("mac") or "").lower()
+    devices = [d for d in updated.get("lan_devices", []) if (d.get("mac") or "").lower() != mac]
+    devices.append(device_dict)
+    updated["lan_devices"] = devices
+    updated["updated_at"] = datetime.now(timezone.utc).isoformat()
+    updated["integrity_sha256"] = compute_baseline_hash(updated)
+    return updated
+
+
+def trust_network_in_baseline(baseline: dict, network_dict: dict) -> dict:
+    """Adds or updates a single AP (SSID + BSSID) in the baseline and refreshes integrity hash."""
+    updated = json.loads(json.dumps(baseline))
+    ssid = network_dict.get("ssid", "")
+    bssid = (network_dict.get("bssid") or "").lower()
+    nets = [
+        n
+        for n in updated.get("networks", [])
+        if not (n.get("ssid") == ssid and (n.get("bssid") or "").lower() == bssid)
+    ]
+    nets.append(network_dict)
+    updated["networks"] = nets
+    updated["updated_at"] = datetime.now(timezone.utc).isoformat()
+    updated["integrity_sha256"] = compute_baseline_hash(updated)
+    return updated
+
+
 def render_alerts_log_text(timeline: list[dict[str, Any]], log_path: Path) -> str:
+    safe_path = escape_markup(str(log_path))
     if not timeline:
         return (
-            f"[dim]Log file: {log_path}[/dim]\n\n"
+            f"[dim]Log file: {safe_path}[/dim]\n\n"
             "[bold green]No alerts logged yet.[/bold green]\n"
             "High-priority alerts and warnings are automatically deduplicated and appended to this log."
         )
-    lines = [f"[dim]Log file: {log_path} ({len(timeline)} recent entries, newest first)[/dim]\n"]
+    lines = [f"[dim]Log file: {safe_path} ({len(timeline)} recent entries, newest first)[/dim]\n"]
     for item in reversed(timeline[-60:]):
-        ts = str(item.get("timestamp_utc", ""))[:19].replace("T", " ")
+        ts = escape_markup(str(item.get("timestamp_utc", ""))[:19].replace("T", " "))
         sev = str(item.get("severity", "INFO")).upper()
-        msg = sanitize_text(str(item.get("message", "")), max_len=240)
+        msg = escape_markup(sanitize_text(str(item.get("message", "")), max_len=240))
         if sev == "ALERT":
             lines.append(f"[dim]{ts}[/dim] [bold red][ALERT][/bold red] {msg}")
         else:
